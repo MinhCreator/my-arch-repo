@@ -6,6 +6,9 @@ yay
 antigravity
 antigravity-ide
 terabox-bin
+# Alternative docker
+kiri
+kiri-lite
 #####
 # Xlibre packages
 
