@@ -2,12 +2,9 @@
 # AUR packages
 fcitx5-lotus-git
 pacman
-catppuccin-fcitx5-git
-zalo-for-linux-git
 yay
 antigravity
 antigravity-ide
-lmstudio-bin
 terabox-bin
 #####
 # Xlibre packages

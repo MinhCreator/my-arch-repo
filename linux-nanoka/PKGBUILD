@@ -41,6 +41,7 @@
 # Path to the list of used modules
 : "${_localmodcfg_path:="$XDG_DATA_HOME/modprobed-db/modprobed.db"}"
 
+
 # Use the current kernel's .config file
 # Enabling this option will use the .config of the RUNNING kernel rather than
 # the ARCH defaults. Useful when the package gets updated and you already went
@@ -114,12 +115,17 @@
 # Build the zfs module in to the kernel
 # WARNING: The ZFS module doesn't build with selected RT sched due to licensing issues.
 # If you use ZFS, refrain from building the RT kernel
-: "${_build_zfs:=yes}"
+: "${_build_zfs:=no}"
 
 # Builds the open nvidia module and package it into a own base
 # This does replace the requirement of nvidia-open-dkms
 # Use this only if you have Turing+ GPU
 : "${_build_nvidia_open:=yes}"
+
+# Builds the closed nvidia module of the 580xx legacy driver and package it into a own base
+# This does replace the requirement of nvidia-580xx-dkms
+# Use this for Maxwell, Pascal and Volta GPUs
+: "${_build_nvidia_580xx:=no}"
 
 # Builds the r8125 module and package it into its own package
 # Replaces requirement for r8125-dkms
@@ -134,27 +140,31 @@
 # 1. Compile Kernel with _autofdo=yes and _build_debug=yes
 # 2. Boot the kernel in QEMU or on your system, see Workload
 # 3. Profile the kernel and convert the profile, see Generating the Profile for AutoFDO
-# 4. Put the profile into the sourcedir
-# 5. Run kernel build again with the _autofdo_profile_name path to profile specified
+# 4. Put the profile beside the PKGBUILD and set _autofdo_profile_name to its filename.
+# 5. Run updpkgsums with the same options as makepkg whenever profile inputs change.
 : "${_autofdo:=no}"
 
 # Name for the AutoFDO profile
 : "${_autofdo_profile_name:=}"
 
-# Propeller should be applied, after the kernel is optimized with AutoFDO
-# Workflow:
-# 1. Proceed with above AutoFDO Optimization, but enable at the final compilation also _propeller
-# 2. Boot into the AutoFDO Kernel and profile it
-# 3. Convert the profile into the propeller profile, example:
-# create_llvm_prof --binary=/usr/src/debug/linux-cachyos-rc/vmlinux --profile=propeller.data --format=propeller --propeller_output_module_name --out=propeller_cc_profile.txt --propeller_symorder=propeller_ld_profile.txt
-# 4. Place the propeller_cc_profile.txt and propeller_ld_profile.txt into the srcdir
-# 5. Enable _propeller_prefix
+# Propeller on top of AutoFDO
+# 1. Keep the AutoFDO profile and _build_debug=yes. Enable _propeller=yes.
+# 2. Boot the training kernel and record the workload again without perf record -z.
+# 3. From the PKGBUILD directory, use the matching training kernel's vmlinux:
+#    generate_propeller_profiles --binary=/usr/src/debug/linux-cachyos/vmlinux \
+#        --profile=propeller.data --cc_profile=propeller_cc_profile.txt \
+#        --ld_profile=propeller_ld_profile.txt
+# 4. Set _propeller_profiles=yes to require both files, run updpkgsums and rebuild
+#    with the same AutoFDO profile. Use makepkg without -e to stage new files.
 : "${_propeller:=no}"
 
-# Enable this after the profiles have been generated
-: "${_propeller_profiles:=no}"
+# auto uses a complete pair beside the PKGBUILD and trains if both are absent.
+# Use no to retrain with old files present, or yes to require both files.
+: "${_propeller_profiles:=auto}"
 
 # ATTENTION: Do not modify after this line
+_die() { error "$@" ; exit 1; }
+
 _is_lto_kernel() {
     [[ "$_use_llvm_lto" = "thin" || "$_use_llvm_lto" = "full"  || "$_use_llvm_lto" = "thin-dist" ]]
     return $?
@@ -174,13 +184,13 @@ else
 fi
 
 pkgbase="linux-nanoka"
-_major=7.2
-_minor=11
+_major=7.3
+_minor=9
 #_minorc=$((_minor+1))
 #_rcver=rc8
 pkgver=${_major}.${_minor}
 _tagrel=1
-pkgrel=1
+pkgrel=2
 _srcname=cachyos-${_major}.${_minor}-${_tagrel}
 pkgdesc='Linux EEVDF + LTO + AutoFDO + Propeller Cachy Sauce Kernel by CachyOS with other patches and improvements. Build by Nanoka with love.'
 _kernver="$pkgver-$pkgrel"
@@ -212,9 +222,11 @@ makedepends=(
 )
 
 _patchsource="https://raw.githubusercontent.com/cachyos/kernel-patches/master/${_major}"
-_nv_ver=615.78.08
+_nv_ver=620.85.02
 _nv_pkg="NVIDIA-Linux-x86_64-${_nv_ver}"
 _nv_open_pkg="NVIDIA-kernel-module-source-${_nv_ver}"
+_nv_580xx_ver=580.196.07
+_nv_580xx_pkg="NVIDIA-Linux-x86_64-${_nv_580xx_ver}"
 source=(
     "https://github.com/CachyOS/linux/releases/download/${_srcname}/${_srcname}.tar.gz"{,.asc}
     "config"
@@ -222,11 +234,14 @@ source=(
 validpgpkeys=(
   E18447AC260021D31F3FF6C4C8A2A4774B8B63C4  # Eric Naim <dnaim@cachyos.org>
   E8B9AA39F054E30E8290D492C3C4820857F654FE  # Peter Jung <admin@ptr1337.dev>
+  FA8F4EED8E0A3C02E087A18E886DC30D41BCA90F  # Peter Jung <ptr1337@cachyos.org>
 )
 
 # LLVM makedepends
 if _is_lto_kernel; then
-    makedepends+=(clang llvm lld)
+    # pahole needs the --lang_exclude fix for merged LTO CUs to generate
+    # BTF for Rust modules
+    makedepends+=(clang llvm lld 'pahole>=1:1.32-2')
     source+=("${_patchsource}/misc/dkms-clang.patch")
     BUILD_FLAGS=(
         CC=clang
@@ -244,30 +259,58 @@ fi
 # ZFS support
 if [ "$_build_zfs" = "yes" ]; then
     makedepends+=(git)
-    source+=("git+https://github.com/cachyos/zfs.git#commit=71a9f9578616a90c3c14bb59629fb4d31bfd68d1")
+    source+=("git+https://github.com/cachyos/zfs.git#commit=ee9e4c47d2e1693b5c74ddceda8b528be3870b73")
 fi
 
 
 if [ "$_build_nvidia_open" = "yes" ]; then
     source+=("https://download.nvidia.com/XFree86/${_nv_open_pkg%"-$_nv_ver"}/${_nv_open_pkg}.tar.xz"
-             "${_patchsource}/misc/nvidia/0002-fix-dsc-correct-RC-parameter-tables-to-match-VESA-DS.patch"
-             "${_patchsource}/misc/nvidia/0003-fix-dp-add-Bigscreen-Beyond-VR-headset-to-WAR-databa.patch")
+             "${_patchsource}/misc/nvidia/0001-fix-dsc-correct-RC-parameter-tables-to-match-VESA-DS.patch"
+             "${_patchsource}/misc/nvidia/0002-fix-dp-add-Bigscreen-Beyond-VR-headset-to-WAR-databa.patch"
+             "${_patchsource}/misc/nvidia/0006-fix-rmapi-insert-DMA-mapping-before-DevMemoryTable-e.patch")
 fi
 
-# Use generated AutoFDO Profile
-if [ "$_autofdo" = "yes" ] && [ -n "$_autofdo_profile_name" ]; then
-    if [ -e "$_autofdo_profile_name" ]; then
-        source+=("$_autofdo_profile_name")
-    else
-        _die "Failed to find file ${_autofdo_profile_name}"
+if [ "$_build_nvidia_580xx" = "yes" ]; then
+    source+=("https://us.download.nvidia.com/XFree86/Linux-x86_64/${_nv_580xx_ver}/${_nv_580xx_pkg}.run"
+             "${_patchsource}/misc/nvidia-580xx/0001-Enable-atomic-kernel-modesetting-by-default.patch"
+             "${_patchsource}/misc/nvidia-580xx/0002-fix-hw-cursor-kde.patch")
+fi
+
+if [[ $_autofdo = yes || $_propeller = yes ]] && ! _is_lto_kernel; then
+    _die "AutoFDO and Propeller require a Clang build. Set _use_llvm_lto=thin."
+fi
+
+# Keep the selected profiles in source so makepkg verifies their checksums.
+_profile_files=()
+if [[ $_autofdo = yes && -n $_autofdo_profile_name ]]; then
+    _profile_files+=("$_autofdo_profile_name")
+fi
+
+if [[ $_propeller = yes ]]; then
+    case "$_propeller_profiles" in
+        auto)
+            if [[ -e propeller_cc_profile.txt || -e propeller_ld_profile.txt ||
+                  -L propeller_cc_profile.txt || -L propeller_ld_profile.txt ]]; then
+                _propeller_profiles=yes
+            else
+                _propeller_profiles=no
+            fi ;;
+        yes|no) ;;
+        *) _die "Set _propeller_profiles to auto, yes or no." ;;
+    esac
+    if [[ $_propeller_profiles = yes ]]; then
+        _profile_files+=(propeller_cc_profile.txt propeller_ld_profile.txt)
     fi
+elif [[ $_propeller_profiles = yes ]]; then
+    _die "Set _propeller=yes to use Propeller profiles."
 fi
 
-# Use generated Propeller Profile
-if [ "$_propeller" = "yes" ] && [ "$_propeller_profiles" = "yes" ]; then
-    source+=(propeller_cc_profile.txt
-             propeller_ld_profile.txt)
-fi
+for _profile in "${_profile_files[@]}"; do
+    [[ $_profile != */* ]] || _die "Use a profile filename beside the PKGBUILD: $_profile"
+    [[ -f $_profile && -r $_profile && -s $_profile ]] ||
+        _die "Missing, unreadable or empty profile beside the PKGBUILD: $_profile"
+    source+=("$_profile")
+done
 
 if [ "$_build_r8125" = "yes" ]; then
     source+=("git+https://github.com/aravance/r8125.git")
@@ -289,9 +332,11 @@ export KBUILD_BUILD_HOST=cachyos
 export KBUILD_BUILD_USER="$pkgbase"
 export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
 
-_die() { error "$@" ; exit 1; }
-
 prepare() {
+    if [ "$_build_nvidia_580xx" = "yes" ]; then
+        sh "${_nv_580xx_pkg}.run" --extract-only
+    fi
+
     cd "$_srcname"
 
     echo "Setting version..."
@@ -307,6 +352,8 @@ prepare() {
         echo "Applying patch $src..."
         if [[ "$patch" == "${_patchsource}"/misc/nvidia/* ]]; then
             patch -Np1 < "../$src" -d "${srcdir}/${_nv_open_pkg}"
+        elif [[ "$patch" == "${_patchsource}"/misc/nvidia-580xx/* ]]; then
+            patch -Np1 < "../$src" -d "${srcdir}/${_nv_580xx_pkg}/kernel"
         else
             patch -Np1 < "../$src"
         fi
@@ -350,7 +397,7 @@ prepare() {
     ### Enable KCFI
     if [ "$_use_kcfi" = "yes" ]; then
         echo "Enabling kCFI"
-        scripts/config -e ARCH_SUPPORTS_CFI_CLANG -e CFI_CLANG -e CFI_AUTO_DEFAULT
+        scripts/config -e CFI
     fi
 
     ### Select LLVM level
@@ -364,12 +411,10 @@ prepare() {
 
     echo "Selecting '$_use_llvm_lto' LLVM level..."
 
-    if ! _is_lto_kernel; then
-        echo "Enabling QR Code Panic for GCC Kernels"
-        scripts/config --set-str DRM_PANIC_SCREEN qr_code -e DRM_PANIC_SCREEN_QR_CODE \
-            --set-str DRM_PANIC_SCREEN_QR_CODE_URL https://panic.archlinux.org/panic_report# \
-            --set-val CONFIG_DRM_PANIC_SCREEN_QR_VERSION 40
-    fi
+    echo "Enabling QR Code Panic"
+    scripts/config --set-str DRM_PANIC_SCREEN qr_code -e DRM_PANIC_SCREEN_QR_CODE \
+        --set-str DRM_PANIC_SCREEN_QR_CODE_URL https://panic.archlinux.org/panic_report# \
+        --set-val CONFIG_DRM_PANIC_SCREEN_QR_VERSION 40
 
     ### Select tick rate
     case "$_HZ_ticks" in
@@ -454,27 +499,6 @@ prepare() {
 
     echo "Selecting '$_hugepage' TRANSPARENT_HUGEPAGE config..."
 
-    # Enable Clang AutoFDO
-    # Add additonal check if Thin or Full LTO is enabled otherwise die
-    if [ "$_autofdo" = "yes" ]; then
-        scripts/config -e AUTOFDO_CLANG
-    fi
-
-    if [ "$_autofdo" = "yes" ] && [ -n "$_autofdo_profile_name" ]; then
-        echo "AutoFDO profile has been found..."
-        BUILD_FLAGS+=(CLANG_AUTOFDO_PROFILE="${srcdir}/${_autofdo_profile_name}")
-    fi
-
-    # Propeller Optimization
-    if [ "$_propeller" = "yes" ]; then
-        scripts/config -e PROPELLER_CLANG
-    fi
-
-    if [ "$_propeller" = "yes" ] && [ "$_propeller_profiles" = "yes" ]; then
-        echo "Propeller profile has been found..."
-        BUILD_FLAGS+=(CLANG_PROPELLER_PROFILE_PREFIX="${srcdir}/propeller")
-    fi
-
     ### Optionally use running kernel's config
     # code originally by nous; http://aur.archlinux.org/packages.php?ID=40191
     if [ "$_use_current" = "yes" ]; then
@@ -499,6 +523,14 @@ prepare() {
         else
             _die "No modprobed.db data found"
         fi
+    fi
+
+    # Apply requested profiling options after importing or pruning the config.
+    if [ "$_autofdo" = "yes" ]; then
+        scripts/config -e AUTOFDO_CLANG
+    fi
+    if [ "$_propeller" = "yes" ]; then
+        scripts/config -e PROPELLER_CLANG
     fi
 
     ### Rewrite configuration
@@ -546,6 +578,29 @@ _sign_modules() {
 
 build() {
     cd "$_srcname"
+    
+    # makepkg -e skips prepare() and source extraction.
+    local profile
+    for profile in "${_profile_files[@]}"; do
+        [[ -f $srcdir/$profile && -r $srcdir/$profile && -s $srcdir/$profile ]] ||
+            _die "Missing or invalid $profile in srcdir. Rerun makepkg without -e."
+    done
+    if [ "$_autofdo" = "yes" ]; then
+        grep -qx 'CONFIG_AUTOFDO_CLANG=y' .config || _die "Prepare a kernel with CONFIG_AUTOFDO_CLANG=y."
+        if [ -n "$_autofdo_profile_name" ]; then
+            echo "Using AutoFDO profile $_autofdo_profile_name..."
+            BUILD_FLAGS+=(CLANG_AUTOFDO_PROFILE="${srcdir}/${_autofdo_profile_name}")
+        fi
+    fi
+    if [ "$_propeller" = "yes" ]; then
+        grep -qx 'CONFIG_PROPELLER_CLANG=y' .config || _die "Prepare a kernel with CONFIG_PROPELLER_CLANG=y."
+        if [ "$_propeller_profiles" = "yes" ]; then
+            echo "Using Propeller compiler and linker profiles..."
+            BUILD_FLAGS+=(CLANG_PROPELLER_PROFILE_PREFIX="${srcdir}/propeller")
+        else
+            echo "Building a Propeller training kernel..."
+        fi
+    fi
 
     make "${BUILD_FLAGS[@]}" -j"$(nproc)" all
 
@@ -563,6 +618,11 @@ build() {
     if [ "$_build_nvidia_open" = "yes" ]; then
         cd "${srcdir}/${_nv_open_pkg}"
         MODULE_FLAGS+=(IGNORE_CC_MISMATCH=yes)
+        CFLAGS= CXXFLAGS= LDFLAGS= make "${BUILD_FLAGS[@]}" "${MODULE_FLAGS[@]}" -j"$(nproc)" modules
+    fi
+
+    if [ "$_build_nvidia_580xx" = "yes" ]; then
+        cd "${srcdir}/${_nv_580xx_pkg}/kernel"
         CFLAGS= CXXFLAGS= LDFLAGS= make "${BUILD_FLAGS[@]}" "${MODULE_FLAGS[@]}" -j"$(nproc)" modules
     fi
 
@@ -639,7 +699,7 @@ _package-headers() {
     if _is_lto_kernel; then
         provides+=(linux-cachyos-lto-headers=$_kernver)
         replaces=(linux-cachyos-lto-headers)
-        depends+=(clang llvm lld)
+        depends+=(clang llvm lld 'pahole>=1:1.32-2')
     fi
 
     cd "${_srcname}"
@@ -704,7 +764,6 @@ _package-headers() {
             install -Dm644 "$_gen" "$builddir/$_gen"
         done < <(find rust -type f -name 'generated_*.rs' -print0)
     fi
-
 
     echo "Installing unstripped VDSO..."
     make INSTALL_MOD_PATH="$pkgdir/usr" vdso_install \
@@ -781,7 +840,7 @@ _package-nvidia-open(){
     pkgdesc="nvidia open modules of ${_nv_ver} driver for the ${pkgbase} kernel"
     depends=("$pkgbase=$_kernver" "nvidia-utils=${_nv_ver}" "libglvnd")
     provides=('NVIDIA-MODULE')
-    conflicts=("$pkgbase-nvidia")
+    conflicts=("$pkgbase-nvidia" "$pkgbase-nvidia-580xx")
     license=('MIT AND GPL-2.0-only')
 
     cd "$_srcname"
@@ -791,6 +850,25 @@ _package-nvidia-open(){
     install -dm755 "${modulesdir}"
     install -m644 kernel-open/*.ko "${modulesdir}"
     install -Dt "$pkgdir/usr/share/licenses/${pkgname}" -m644 COPYING
+
+    _sign_modules "${modulesdir}"
+    find "$pkgdir" -name '*.ko' -exec zstd --rm -19 -T0 {} +
+}
+
+_package-nvidia-580xx(){
+    pkgdesc="nvidia module of ${_nv_580xx_ver} driver for the ${pkgbase} kernel"
+    depends=("$pkgbase=$_kernver" "nvidia-580xx-utils=${_nv_580xx_ver}" "libglvnd")
+    provides=('NVIDIA-MODULE')
+    conflicts=("$pkgbase-nvidia-open")
+    license=('custom')
+
+    cd "$_srcname"
+    local modulesdir="$pkgdir/usr/lib/modules/$(<version)/extramodules"
+
+    cd "${srcdir}/${_nv_580xx_pkg}"
+    install -dm755 "${modulesdir}"
+    install -m644 kernel/*.ko "${modulesdir}"
+    install -Dt "$pkgdir/usr/share/licenses/${pkgname}" -m644 LICENSE
 
     _sign_modules "${modulesdir}"
     find "$pkgdir" -name '*.ko' -exec zstd --rm -19 -T0 {} +
@@ -821,6 +899,7 @@ pkgname=("$pkgbase")
 pkgname+=("$pkgbase-headers")
 [ "$_build_zfs" = "yes" ] && pkgname+=("$pkgbase-zfs")
 [ "$_build_nvidia_open" = "yes" ] && pkgname+=("$pkgbase-nvidia-open")
+[ "$_build_nvidia_580xx" = "yes" ] && pkgname+=("$pkgbase-nvidia-580xx")
 [ "$_build_r8125" = "yes" ] && pkgname+=("$pkgbase-r8125")
 for _p in "${pkgname[@]}"; do
     eval "package_$_p() {
@@ -829,13 +908,12 @@ for _p in "${pkgname[@]}"; do
     }"
 done
 
-
-b2sums=('7d109d528db5d5d746f6c4c21e7f46ca7ade14fb7474e12fb39ce64369b71c7be92715db86b48823cdf0670b86d41d1f633a69d2e87038f2800b756d1b375842'
+b2sums=('dd6d5bf09ed0edafd56b8a4421aa9c431e3d169bb3701ad377240edc674ae49b3a92df396a3a2f4b791fbafb6391aeb62f488054285e7910d0c93e75531e214d'
         'SKIP'
-        'c7d7d02582c853cfa9cf651c22788bee023b75a3f45c8c615410a303a1746c93982b8d4b8941eb0ab1dd7d704e1ab26380cade9a6eef1aa7e0f30112f08ef3a9'
+        'c0197449ff59caa9884262b0e18921fa8899e65db701615580dd309e314a9c892b1f8d5fe4be21743ce3fc2faeddc85a205a9082d677e29eb84a90cef6070092'
         'c992567bd7dd8553432be496ffa1c17e2f5ebe9c7edb51945cf977e1b742dd6517c210d8843bb82744ca705efd07f8027cd7dde41b50215ebd707a34aa81462e'
-        '41934cd15c3909cb8613faf2f6c7af81bcf845bf4c0fb77418cfb0b7bacba81398c1d4bd1845958e68becd0ccfda63e17fd77c7d55c36203ed40fd19eb867ac9'
-        '7a73f396965056bf7ca8506e37cb7719bfcc2a79e8c44a7477a038cf39ca7630c6de96b42d8d56e23640d40b80f6fa8dde20bdb843832913de3d0f93f650ce68'
-        'f119d6eb87e5ead55845536a7a96732fffa9ab9a537e66994e0fdee303eb64b2cb445277794e4419b2281d2d7eafc40a72be395ce3239ce7316f89e27cb5f88c'
-        '870fcd01ea0b3a2bc11fe43b2333f30add0067e5f77ee820f771f8e95a0b4e9ba2f7d822e5337d0c51f4a34c843f76b2148c853614e68a024393073fff7d99da'
+        '390d1761b0ac3db00db8c8de4fa249aded45f67dcd7ff55d995910862fc968761bedae1f9f0191471c4cbc6bbae76b371c99847c4bbf8789a50fce8e56f49d5a'
+        '43386fb36a975bd5215d477bd2e11d91adbdc20393b9898788ee5734834aaeb6af83e8e493a0d20f6bd7fd6ecbff124f7877ede44c3beafb007b9c7effa44fe6'
+        '8106fe252012ca17f32c56877a98e047befe15c71adc0e6c97927760e08bfe7f78a8b71721470564514328c470f26345ec81796bd9dedd47a6c330d57205fae8'
+        'a4f5321f838f380fb2c53be2c3a0f7f62ae82c21a3657e2c8124f48a31dae3426d5a66cdfc2ed9f71cae232bebb37029aa29b75fe4f34b217ec30cc092706158'
         'SKIP')
