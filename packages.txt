@@ -6,6 +6,8 @@ yay
 antigravity
 antigravity-ide
 terabox-bin
+unsloth-bin
+lmstudio-bin
 # Alternative docker
 kiri
 kiri-lite
